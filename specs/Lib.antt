@@ -1,0 +1,5 @@
+from RattleGenerated.Prelude use Bool, leb, true, ℕ
+
+-- Bounded recursion depth contract for rattle-json (MAX_NESTING_DEPTH = 128).
+abbrev pub valid_json_depth : ℕ → Bool
+valid_json_depth depth = leb depth 128

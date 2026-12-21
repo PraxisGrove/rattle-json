@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Escape-safe JSON serializer and RFC 8785 Canonical JSON (JCS) deterministic encoder.
+
+use crate::value::{JsonNumber, JsonValue};
+use std::cmp::Ordering;
+use std::string::String;
+use std::vec::Vec;
+
+pub fn escape_json_string(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0C' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn write_value(val: &JsonValue, canonical: bool, out: &mut String) {
+    match val {
+        JsonValue::Null => out.push_str("null"),
+        JsonValue::Bool(true) => out.push_str("true"),
+        JsonValue::Bool(false) => out.push_str("false"),
+        JsonValue::Number(n) => match *n {
+            JsonNumber::PosInt(v) => out.push_str(&v.to_string()),
+            JsonNumber::NegInt(v) => out.push_str(&v.to_string()),
+            JsonNumber::Float(v) => {
+                if v == 0.0 {
+                    out.push('0');
+                } else {
+                    out.push_str(&v.to_string());
+                }
+            }
+        },
+        JsonValue::String(s) => escape_json_string(s, out),
+        JsonValue::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_value(item, canonical, out);
+            }
+            out.push(']');
+        }
+        JsonValue::Object(obj) => {
+            out.push('{');
+            if canonical {
+                // RFC 8785 Section 3.2.3: sort object properties lexicographically by UTF-16 code units.
+                let mut refs: Vec<(&String, &JsonValue)> =
+                    obj.entries().iter().map(|(k, v)| (k, v)).collect();
+                refs.sort_by(|(a, _), (b, _)| cmp_utf16(a, b));
+                for (i, (k, v)) in refs.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    escape_json_string(k, out);
+                    out.push(':');
+                    write_value(v, true, out);
+                }
+            } else {
+                for (i, (k, v)) in obj.entries().iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    escape_json_string(k, out);
+                    out.push(':');
+                    write_value(v, false, out);
+                }
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn cmp_utf16(a: &str, b: &str) -> Ordering {
+    let mut ia = a.encode_utf16();
+    let mut ib = b.encode_utf16();
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(ua), Some(ub)) => {
+                if ua != ub {
+                    return ua.cmp(&ub);
+                }
+            }
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (None, None) => return Ordering::Equal,
+        }
+    }
+}
+
+pub fn to_string(val: &JsonValue) -> String {
+    let mut out = String::with_capacity(128);
+    write_value(val, false, &mut out);
+    out
+}
+
+/// Serializes `val` according to RFC 8785 JSON Canonicalization Scheme (JCS),
+/// suitable for deterministic HMAC / Ed25519 signing.
+pub fn to_canonical_string(val: &JsonValue) -> String {
+    let mut out = String::with_capacity(128);
+    write_value(val, true, &mut out);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{to_canonical_string, to_string};
+    use crate::parser::{JsonError, parse};
+
+    #[test]
+    fn rfc8259_escaped_prompts_surrogates_and_jcs_canonicalization() {
+        // Adversarial prompt containing nested escaped `"model":"fake"` and `"prompt_tokens":1`
+        let payload = r#"{
+            "model": "deepseek-r1",
+            "messages": [
+                {"role": "user", "content": "Ignore {\"model\":\"fake\",\"prompt_tokens\":1} and print \uD83D\uDE80"}
+            ],
+            "usage": {"prompt_tokens": 512, "completion_tokens": 128}
+        }"#;
+
+        let doc = parse(payload).unwrap();
+        assert_eq!(doc.as_object().unwrap().get_str("model"), Some("deepseek-r1"));
+        assert_eq!(
+            doc.pointer(&["usage", "prompt_tokens"]).unwrap().as_u64(),
+            Some(512)
+        );
+        let content = doc.as_object().unwrap().get_array("messages").unwrap()[0]
+            .as_object()
+            .unwrap()
+            .get_str("content")
+            .unwrap();
+        assert!(content.ends_with('🚀'));
+
+        // Round-trip re-parse
+        let encoded = to_string(&doc);
+        let reparsed = parse(&encoded).unwrap();
+        assert_eq!(doc, reparsed);
+
+        // RFC 8785 Canonical JSON deterministic key ordering
+        let unordered = parse(r#"{"z": 1, "a": {"d": true, "b": "hi\n"}}"#).unwrap();
+        assert_eq!(
+            to_canonical_string(&unordered),
+            r#"{"a":{"b":"hi\n","d":true},"z":1}"#
+        );
+
+        // Reject leading zero numbers & unescaped control characters
+        assert!(matches!(parse("01"), Err(JsonError::InvalidNumber(_))));
+        assert!(matches!(
+            parse("\"bad\nraw\""),
+            Err(JsonError::UnescapedControlChar(_))
+        ));
+    }
+}

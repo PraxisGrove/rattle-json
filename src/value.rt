@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Exact-integer-preserving JSON value tree and ergonomic field accessors.
+
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum JsonNumber {
+    PosInt(u64),
+    NegInt(i64),
+    Float(f64),
+}
+
+impl JsonNumber {
+    pub fn as_u64(self) -> Option<u64> {
+        match self {
+            JsonNumber::PosInt(v) => Some(v),
+            JsonNumber::NegInt(v) if v >= 0 => Some(v as u64),
+            _ => None,
+        }
+    }
+
+    pub fn as_i64(self) -> Option<i64> {
+        match self {
+            JsonNumber::PosInt(v) => i64::try_from(v).ok(),
+            JsonNumber::NegInt(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(self) -> f64 {
+        match self {
+            JsonNumber::PosInt(v) => v as f64,
+            JsonNumber::NegInt(v) => v as f64,
+            JsonNumber::Float(v) => v,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct JsonObject {
+    entries: Vec<(String, JsonValue)>,
+}
+
+impl JsonObject {
+    pub fn new() -> JsonObject {
+        JsonObject {
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn with_capacity(cap: usize) -> JsonObject {
+        JsonObject {
+            entries: Vec::with_capacity(cap),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn entries(&self) -> &[(String, JsonValue)] {
+        &self.entries
+    }
+
+    pub fn insert(&mut self, key: impl Into<String>, value: JsonValue) {
+        let k = key.into();
+        for (ek, ev) in &mut self.entries {
+            if *ek == k {
+                *ev = value;
+                return;
+            }
+        }
+        self.entries.push((k, value));
+    }
+
+    pub fn get(&self, key: &str) -> Option<&JsonValue> {
+        for (k, v) in &self.entries {
+            if k == key {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    pub fn get_str(&self, key: &str) -> Option<&str> {
+        self.get(key)?.as_str()
+    }
+
+    pub fn get_u64(&self, key: &str) -> Option<u64> {
+        self.get(key)?.as_u64()
+    }
+
+    pub fn get_i64(&self, key: &str) -> Option<i64> {
+        self.get(key)?.as_i64()
+    }
+
+    pub fn get_bool(&self, key: &str) -> Option<bool> {
+        self.get(key)?.as_bool()
+    }
+
+    pub fn get_object(&self, key: &str) -> Option<&JsonObject> {
+        self.get(key)?.as_object()
+    }
+
+    pub fn get_array(&self, key: &str) -> Option<&[JsonValue]> {
+        self.get(key)?.as_array()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum JsonValue {
+    Null,
+    Bool(bool),
+    Number(JsonNumber),
+    String(String),
+    Array(Vec<JsonValue>),
+    Object(JsonObject),
+}
+
+impl JsonValue {
+    pub fn object() -> JsonValue {
+        JsonValue::Object(JsonObject::new())
+    }
+
+    pub fn is_null(&self) -> bool {
+        matches!(self, JsonValue::Null)
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            JsonValue::Bool(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            JsonValue::Number(n) => n.as_u64(),
+            _ => None,
+        }
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            JsonValue::Number(n) => n.as_i64(),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            JsonValue::Number(n) => Some(n.as_f64()),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            JsonValue::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_array(&self) -> Option<&[JsonValue]> {
+        match self {
+            JsonValue::Array(a) => Some(a.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_object(&self) -> Option<&JsonObject> {
+        match self {
+            JsonValue::Object(o) => Some(o),
+            _ => None,
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&JsonValue> {
+        self.as_object()?.get(key)
+    }
+
+    /// Traverses nested object keys (`&["usage", "prompt_tokens"]`) without panicking.
+    pub fn pointer(&self, keys: &[&str]) -> Option<&JsonValue> {
+        let mut cur = self;
+        for &k in keys {
+            cur = cur.get(k)?;
+        }
+        Some(cur)
+    }
+}
+
+impl From<bool> for JsonValue {
+    fn from(v: bool) -> JsonValue {
+        JsonValue::Bool(v)
+    }
+}
+
+impl From<u64> for JsonValue {
+    fn from(v: u64) -> JsonValue {
+        JsonValue::Number(JsonNumber::PosInt(v))
+    }
+}
+
+impl From<i64> for JsonValue {
+    fn from(v: i64) -> JsonValue {
+        if v >= 0 {
+            JsonValue::Number(JsonNumber::PosInt(v as u64))
+        } else {
+            JsonValue::Number(JsonNumber::NegInt(v))
+        }
+    }
+}
+
+impl From<&str> for JsonValue {
+    fn from(v: &str) -> JsonValue {
+        JsonValue::String(String::from(v))
+    }
+}
+
+impl From<String> for JsonValue {
+    fn from(v: String) -> JsonValue {
+        JsonValue::String(v)
+    }
+}
